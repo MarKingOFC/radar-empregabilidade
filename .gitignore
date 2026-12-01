@@ -1,0 +1,21 @@
+# Ambiente virtual Python
+venv/
+.venv/
+
+# Arquivos temporários do Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Segredos e credenciais (NUNCA subir para o GitHub!)
+.env
+
+# Dados locais temporários de teste
+data/raw/
+*.csv
+*.parquet
+
+# Arquivos de sistema / IDE
+.DS_Store
+Thumbs.db
+.vscode/

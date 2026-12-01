@@ -1,0 +1,33 @@
+name: ETL Diario - Radar de Empregabilidade
+
+on:
+  # Executa automaticamente todos os dias às 06:00 (Horário de Brasília / 09:00 UTC)
+  schedule:
+    - cron: "0 9 * * *"
+
+  # Permite disparar manualmente na aba "Actions" do GitHub sempre que quiser
+  workflow_dispatch:
+
+jobs:
+  executar-etl:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar código do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Instalar bibliotecas do projeto
+        run: pip install -r requirements.txt
+
+      - name: Executar pipeline ETL (APIs -> PostgreSQL Neon)
+        env:
+          ADZUNA_APP_ID: ${{ secrets.ADZUNA_APP_ID }}
+          ADZUNA_APP_KEY: ${{ secrets.ADZUNA_APP_KEY }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python src/run_etl.py
