@@ -11,6 +11,7 @@ on:
 jobs:
   executar-etl:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Baixar código do repositório
@@ -30,4 +31,4 @@ jobs:
           ADZUNA_APP_ID: ${{ secrets.ADZUNA_APP_ID }}
           ADZUNA_APP_KEY: ${{ secrets.ADZUNA_APP_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: python src/run_etl.py
+        run: python -u src/run_etl.py

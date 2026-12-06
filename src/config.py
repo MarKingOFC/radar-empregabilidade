@@ -24,7 +24,11 @@ def get_engine():
         raise ValueError("Variável DATABASE_URL não encontrada no ambiente ou .env.")
     if database_url.startswith("postgres://"):
         database_url = database_url.replace("postgres://", "postgresql://", 1)
-    return create_engine(database_url, pool_pre_ping=True)
+    return create_engine(
+        database_url,
+        pool_pre_ping=True,
+        connect_args={"connect_timeout": 15},
+    )
 
 
 def get_adzuna_credentials() -> tuple[str, str]:

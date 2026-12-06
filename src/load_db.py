@@ -1,12 +1,16 @@
 """
 Módulo de carga incremental (Load) no PostgreSQL (Neon).
 
-Usa UPSERT (ON CONFLICT) em todas as tabelas para garantir idempotência:
-o pipeline pode rodar todos os dias sem jamais duplicar registros.
+Usa inserção em lote (psycopg2.extras.execute_values) + UPSERT (ON CONFLICT)
+para garantir duas coisas ao mesmo tempo:
+  1. Idempotência: o pipeline pode rodar todo dia sem jamais duplicar dados.
+  2. Alta performance: envia 500 linhas por viagem de rede (carga em segundos
+     mesmo rodando no GitHub Actions).
 """
 
 from datetime import date, timedelta
 import pandas as pd
+from psycopg2.extras import execute_values
 from sqlalchemy import text
 from config import EIXOS_SENAC, HABILIDADES_CATALOGO
 
@@ -22,46 +26,44 @@ DIAS_SEMANA = {
 }
 
 
+def _executar_em_lote(conn, sql_insert: str, linhas: list[tuple], page_size: int = 500) -> None:
+    """Executa INSERT ... VALUES %s em lotes usando a conexão nativa psycopg2."""
+    if not linhas:
+        return
+    raw_conn = conn.connection.driver_connection
+    with raw_conn.cursor() as cur:
+        execute_values(cur, sql_insert, linhas, page_size=page_size)
+
+
 def carregar_dim_eixos(conn) -> dict[str, int]:
-    """Popula dim_eixo_curso e retorna mapa {codigo_eixo: id_eixo}."""
-    stmt = text(
-        """
+    """Popula dim_eixo_curso em lote e retorna mapa {codigo_eixo: id_eixo}."""
+    sql = """
         INSERT INTO dim_eixo_curso (codigo_eixo, nome_eixo, descricao)
-        VALUES (:codigo_eixo, :nome_eixo, :descricao)
+        VALUES %s
         ON CONFLICT (codigo_eixo) DO UPDATE
         SET nome_eixo = EXCLUDED.nome_eixo,
             descricao = EXCLUDED.descricao;
-        """
-    )
-    for eixo in EIXOS_SENAC:
-        conn.execute(
-            stmt,
-            {
-                "codigo_eixo": eixo["codigo_eixo"],
-                "nome_eixo": eixo["nome_eixo"],
-                "descricao": eixo["descricao"],
-            },
-        )
+    """
+    linhas = [
+        (e["codigo_eixo"], e["nome_eixo"], e["descricao"])
+        for e in EIXOS_SENAC
+    ]
+    _executar_em_lote(conn, sql, linhas)
 
     rows = conn.execute(text("SELECT codigo_eixo, id_eixo FROM dim_eixo_curso;")).fetchall()
     return {row[0]: row[1] for row in rows}
 
 
 def carregar_dim_habilidades(conn) -> dict[str, int]:
-    """Popula dim_habilidade e retorna mapa {nome_habilidade: id_habilidade}."""
-    stmt = text(
-        """
+    """Popula dim_habilidade em lote e retorna mapa {nome_habilidade: id_habilidade}."""
+    sql = """
         INSERT INTO dim_habilidade (nome_habilidade, categoria_habilidade)
-        VALUES (:nome_habilidade, :categoria_habilidade)
+        VALUES %s
         ON CONFLICT (nome_habilidade) DO UPDATE
         SET categoria_habilidade = EXCLUDED.categoria_habilidade;
-        """
-    )
-    dados = [
-        {"nome_habilidade": nome, "categoria_habilidade": categoria}
-        for nome, categoria, _ in HABILIDADES_CATALOGO
-    ]
-    conn.execute(stmt, dados)
+    """
+    linhas = [(nome, categoria) for nome, categoria, _ in HABILIDADES_CATALOGO]
+    _executar_em_lote(conn, sql, linhas)
 
     rows = conn.execute(text("SELECT nome_habilidade, id_habilidade FROM dim_habilidade;")).fetchall()
     return {row[0]: row[1] for row in rows}
@@ -77,64 +79,63 @@ def carregar_dim_calendario(conn, ano_inicio: int = 2024, ano_fim: int = 2028) -
     if total_existente >= total_esperado:
         return
 
-    registros = []
+    linhas = []
     while data_atual <= data_fim:
-        registros.append(
-            {
-                "data": data_atual,
-                "ano": data_atual.year,
-                "mes": data_atual.month,
-                "nome_mes": NOMES_MESES[data_atual.month],
-                "trimestre": (data_atual.month - 1) // 3 + 1,
-                "dia": data_atual.day,
-                "dia_semana_num": data_atual.weekday() + 1,
-                "dia_semana_nome": DIAS_SEMANA[data_atual.weekday()],
-                "ano_mes": data_atual.strftime("%Y-%m"),
-            }
+        linhas.append(
+            (
+                data_atual,
+                data_atual.year,
+                data_atual.month,
+                NOMES_MESES[data_atual.month],
+                (data_atual.month - 1) // 3 + 1,
+                data_atual.day,
+                data_atual.weekday() + 1,
+                DIAS_SEMANA[data_atual.weekday()],
+                data_atual.strftime("%Y-%m"),
+            )
         )
         data_atual += timedelta(days=1)
 
-    stmt = text(
-        """
+    sql = """
         INSERT INTO dim_calendario (
             data, ano, mes, nome_mes, trimestre, dia,
             dia_semana_num, dia_semana_nome, ano_mes
         )
-        VALUES (
-            :data, :ano, :mes, :nome_mes, :trimestre, :dia,
-            :dia_semana_num, :dia_semana_nome, :ano_mes
-        )
+        VALUES %s
         ON CONFLICT (data) DO NOTHING;
-        """
-    )
-    conn.execute(stmt, registros)
+    """
+    _executar_em_lote(conn, sql, linhas, page_size=500)
 
 
 def carregar_dim_localidades(conn, df_localidades: pd.DataFrame) -> dict[str, int]:
-    """Insere novas localidades padronizadas e retorna mapa {chave_localidade: id_localidade}."""
+    """Insere/atualiza localidades em lote e retorna mapa {chave_localidade: id_localidade}."""
     if not df_localidades.empty:
-        stmt = text(
-            """
+        sql = """
             INSERT INTO dim_localidade (
                 chave_localidade, cidade, uf, nome_estado, regiao, codigo_ibge_uf
             )
-            VALUES (
-                :chave_localidade, :cidade, :uf, :nome_estado, :regiao, :codigo_ibge_uf
-            )
+            VALUES %s
             ON CONFLICT (chave_localidade) DO UPDATE
             SET cidade = EXCLUDED.cidade,
                 uf = EXCLUDED.uf,
                 nome_estado = EXCLUDED.nome_estado,
                 regiao = EXCLUDED.regiao,
                 codigo_ibge_uf = EXCLUDED.codigo_ibge_uf;
-            """
-        )
-        registros = []
+        """
+        linhas = []
         for row in df_localidades.to_dict(orient="records"):
             cod = row.get("codigo_ibge_uf")
-            row["codigo_ibge_uf"] = int(cod) if pd.notna(cod) else None
-            registros.append(row)
-        conn.execute(stmt, registros)
+            linhas.append(
+                (
+                    row["chave_localidade"],
+                    row["cidade"],
+                    row["uf"],
+                    row["nome_estado"],
+                    row["regiao"],
+                    int(cod) if pd.notna(cod) else None,
+                )
+            )
+        _executar_em_lote(conn, sql, linhas, page_size=500)
 
     rows = conn.execute(text("SELECT chave_localidade, id_localidade FROM dim_localidade;")).fetchall()
     return {row[0]: row[1] for row in rows}
@@ -147,29 +148,22 @@ def carregar_fato_vagas(
     mapa_localidades: dict[str, int],
 ) -> int:
     """
-    Faz UPSERT em fato_vagas e retorna quantas vagas NOVAS foram inseridas nesta execução.
+    Faz UPSERT em lote na fato_vagas e retorna quantas vagas NOVAS foram inseridas.
     """
     if df_vagas.empty:
         return 0
 
     antes = conn.execute(text("SELECT COUNT(*) FROM fato_vagas;")).scalar()
 
-    stmt = text(
-        """
+    sql = """
         INSERT INTO fato_vagas (
             id_vaga_origem, id_eixo, id_localidade, data_publicacao,
-            data_primeira_coleta, data_ultima_atualizacao, titulo_vaga,
-            empresa, categoria_adzuna, termo_busca, salario_min, salario_max,
-            salario_medio, salario_mensal_estimado, salario_estimado, tipo_contrato,
+            data_primeira_coleta, titulo_vaga, empresa, categoria_adzuna,
+            termo_busca, salario_min, salario_max, salario_medio,
+            salario_mensal_estimado, salario_estimado, tipo_contrato,
             modalidade, senioridade, url_vaga, descricao_resumo
         )
-        VALUES (
-            :id_vaga_origem, :id_eixo, :id_localidade, :data_publicacao,
-            :data_primeira_coleta, CURRENT_TIMESTAMP, :titulo_vaga,
-            :empresa, :categoria_adzuna, :termo_busca, :salario_min, :salario_max,
-            :salario_medio, :salario_mensal_estimado, :salario_estimado, :tipo_contrato,
-            :modalidade, :senioridade, :url_vaga, :descricao_resumo
-        )
+        VALUES %s
         ON CONFLICT (id_vaga_origem) DO UPDATE
         SET id_localidade = EXCLUDED.id_localidade,
             data_ultima_atualizacao = CURRENT_TIMESTAMP,
@@ -182,40 +176,35 @@ def carregar_fato_vagas(
             ),
             modalidade = EXCLUDED.modalidade,
             senioridade = EXCLUDED.senioridade;
-        """
-    )
+    """
 
-    registros = []
+    linhas = []
     for row in df_vagas.to_dict(orient="records"):
-        registros.append(
-            {
-                "id_vaga_origem": row["id_vaga_origem"],
-                "id_eixo": mapa_eixos[row["codigo_eixo"]],
-                "id_localidade": mapa_localidades[row["chave_localidade"]],
-                "data_publicacao": row["data_publicacao"],
-                "data_primeira_coleta": row["data_primeira_coleta"],
-                "titulo_vaga": row["titulo_vaga"],
-                "empresa": row["empresa"],
-                "categoria_adzuna": row["categoria_adzuna"],
-                "termo_busca": row["termo_busca"],
-                "salario_min": None if pd.isna(row["salario_min"]) else float(row["salario_min"]),
-                "salario_max": None if pd.isna(row["salario_max"]) else float(row["salario_max"]),
-                "salario_medio": None if pd.isna(row["salario_medio"]) else float(row["salario_medio"]),
-                "salario_mensal_estimado": (
-                    None
-                    if pd.isna(row["salario_mensal_estimado"])
-                    else float(row["salario_mensal_estimado"])
-                ),
-                "salario_estimado": None if pd.isna(row["salario_estimado"]) else bool(row["salario_estimado"]),
-                "tipo_contrato": row["tipo_contrato"],
-                "modalidade": row["modalidade"],
-                "senioridade": row["senioridade"],
-                "url_vaga": row["url_vaga"],
-                "descricao_resumo": row["descricao_resumo"],
-            }
+        linhas.append(
+            (
+                row["id_vaga_origem"],
+                mapa_eixos[row["codigo_eixo"]],
+                mapa_localidades[row["chave_localidade"]],
+                row["data_publicacao"],
+                row["data_primeira_coleta"],
+                row["titulo_vaga"],
+                row["empresa"],
+                row["categoria_adzuna"],
+                row["termo_busca"],
+                None if pd.isna(row["salario_min"]) else float(row["salario_min"]),
+                None if pd.isna(row["salario_max"]) else float(row["salario_max"]),
+                None if pd.isna(row["salario_medio"]) else float(row["salario_medio"]),
+                None if pd.isna(row["salario_mensal_estimado"]) else float(row["salario_mensal_estimado"]),
+                None if pd.isna(row["salario_estimado"]) else bool(row["salario_estimado"]),
+                row["tipo_contrato"],
+                row["modalidade"],
+                row["senioridade"],
+                row["url_vaga"],
+                row["descricao_resumo"],
+            )
         )
 
-    conn.execute(stmt, registros)
+    _executar_em_lote(conn, sql, linhas, page_size=500)
     depois = conn.execute(text("SELECT COUNT(*) FROM fato_vagas;")).scalar()
     return depois - antes
 
@@ -225,50 +214,45 @@ def carregar_fato_vaga_habilidades(
     df_skills: pd.DataFrame,
     mapa_habilidades: dict[str, int],
 ) -> int:
-    """Insere vínculos (vaga <-> habilidade) ignorando duplicatas."""
+    """Insere vínculos (vaga <-> habilidade) em lote ignorando duplicatas."""
     if df_skills.empty:
         return 0
 
-    stmt = text(
-        """
+    sql = """
         INSERT INTO fato_vaga_habilidades (id_vaga_origem, id_habilidade)
-        VALUES (:id_vaga_origem, :id_habilidade)
+        VALUES %s
         ON CONFLICT (id_vaga_origem, id_habilidade) DO NOTHING;
-        """
-    )
-    registros = [
-        {
-            "id_vaga_origem": row["id_vaga_origem"],
-            "id_habilidade": mapa_habilidades[row["nome_habilidade"]],
-        }
+    """
+    linhas = [
+        (row["id_vaga_origem"], mapa_habilidades[row["nome_habilidade"]])
         for row in df_skills.to_dict(orient="records")
         if row["nome_habilidade"] in mapa_habilidades
     ]
-    conn.execute(stmt, registros)
-    return len(registros)
+    _executar_em_lote(conn, sql, linhas, page_size=1000)
+    return len(linhas)
 
 
 def carregar_indicadores_economicos(conn, registros_bcb: list[dict]) -> int:
-    """Faz UPSERT dos indicadores do Banco Central (IPCA e Selic)."""
+    """Faz UPSERT em lote dos indicadores do Banco Central (IPCA e Selic)."""
     if not registros_bcb:
         return 0
 
-    stmt = text(
-        """
+    sql = """
         INSERT INTO fato_indicadores_economicos (
-            data_referencia, indicador, valor, unidade, atualizado_em
+            data_referencia, indicador, valor, unidade
         )
-        VALUES (
-            :data_referencia, :indicador, :valor, :unidade, CURRENT_TIMESTAMP
-        )
+        VALUES %s
         ON CONFLICT (data_referencia, indicador) DO UPDATE
         SET valor = EXCLUDED.valor,
             unidade = EXCLUDED.unidade,
             atualizado_em = CURRENT_TIMESTAMP;
-        """
-    )
-    conn.execute(stmt, registros_bcb)
-    return len(registros_bcb)
+    """
+    linhas = [
+        (r["data_referencia"], r["indicador"], r["valor"], r["unidade"])
+        for r in registros_bcb
+    ]
+    _executar_em_lote(conn, sql, linhas, page_size=500)
+    return len(linhas)
 
 
 def saneamento_historico(conn, mapa_municipios: dict[str, dict]) -> None:
@@ -285,12 +269,13 @@ def saneamento_historico(conn, mapa_municipios: dict[str, dict]) -> None:
                 WHEN salario_medio BETWEEN 4800 AND 600000 THEN ROUND(salario_medio / 12.0, 2)
                 ELSE NULL
             END
-            WHERE salario_medio IS NOT NULL;
+            WHERE salario_medio IS NOT NULL
+              AND salario_mensal_estimado IS NULL
+              AND salario_medio BETWEEN 4800 AND 600000;
             """
         )
     )
 
-    # Atualiza localidade 'Brasil' antiga -> 'Brasil (Nacional)' / BR
     from extract_ibge import normalizar_texto
 
     rows_ni = conn.execute(
